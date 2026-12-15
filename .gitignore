@@ -10,3 +10,4 @@ outputs/
 *.log
 *.txt
 *.png
+.venv_Swin/
