@@ -1,0 +1,12 @@
+__pycache__/
+checkpoints/
+outputs/
+*.pth
+*.pt
+.ipynb_checkpoints/
+*.csv
+*.json
+*.pkl
+*.log
+*.txt
+*.png
