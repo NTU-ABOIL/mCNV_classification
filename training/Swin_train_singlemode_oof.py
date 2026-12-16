@@ -82,8 +82,7 @@ torch.backends.cudnn.benchmark = False
 
 
 # ===================== DEFAULT CONFIG =====================
-PROJECT_ROOT_DIR = "/data/Irene/SwinTransformer/Swin_Meta"
-
+PROJECT_ROOT_DIR = "/srv/mCNV_ML/Swin_Meta"
 MASTER_MANIFEST_CSV = os.path.join(
     PROJECT_ROOT_DIR,
     "outputs", "manifests", "master_split", "master_manifest.csv"
@@ -108,23 +107,28 @@ SINGLE_FOLD_INDEX = 1  # 1-based fold index if EXECUTE_SINGLE_FOLD=True
 BATCH_SIZE = 16
 NUM_EPOCHS = 100
 LR = 2e-6
-WEIGHT_DECAY = 0.01
+WEIGHT_DECAY = 0.05 # original 0.01 or 0.05 (seems bad)
 GRAD_CLIP = 1.0
-DROP_RATE = 0.0
+DROP_RATE = 0.2 # original 0.0
 
 # optimizer / unfreeze
-UNFREEZE_MODE = "FULL_FINETUNE"   # FIXED_BACKBONE / FULL_FINETUNE / LLRD_FULL
+UNFREEZE_MODE = "LLRD_FULL"   # FIXED_BACKBONE / FULL_FINETUNE / LLRD_FULL
 BACKBONE_LR_MULT = 0.1
 LLRD_DECAY = 0.85
 
 # focal-bce
 FOCAL_LOSS_ALPHA = {
+    "OCT0": [0.5, 0.5],
+    "OCT1": [0.5, 0.5],
+    "OCTA3": [0.5, 0.5],
+}
+"""
+org:
+FOCAL_LOSS_ALPHA = {
     "OCT0": [0.110, 0.890],
     "OCT1": [0.113, 0.887],
     "OCTA3": [0.130, 0.870],
 }
-"""
-org:
 FOCAL_LOSS_ALPHA = {
     "OCT0": [0.4, 3.2],
     "OCT1": [0.4, 3.2],
@@ -149,7 +153,7 @@ org:
 
 # TS / early stop
 USE_TEMPERATURE_SCALING = True
-EARLY_STOPPING_PATIENCE = 10
+EARLY_STOPPING_PATIENCE = 20
 EARLY_STOP_MIN_DELTA = 1e-4
 
 
@@ -428,6 +432,8 @@ def build_optimizer(
             else:
                 lid = swin_layer_id_from_name(name)
                 pg_lr = lr * backbone_lr_mult * (llrd_decay ** (max_backbone_id - lid))
+                if 0>lid or lid > max_backbone_id:
+                    raise ValueError(f"Unexpected layer_id={lid} for {name}")
 
             pg_wd = 0.0 if is_no_weight_decay(name, p) else weight_decay
             key = (pg_lr, pg_wd)
@@ -655,7 +661,7 @@ def train_one_fold(
     if USE_WEIGHTED_SAMPLER:
         train_targets = train_df["y_true"].astype(int).to_numpy()
         cls_w = torch.as_tensor(MANUAL_SAMPLE_WEIGHTS[modality], dtype=torch.double)
-        tr_targets_t = torch.as_tensor(train_targets, dtype=torch.long)
+        tr_targets_t = torch.tensor(train_targets, dtype=torch.long)
         sample_w = cls_w[tr_targets_t].double().cpu()
 
         sampler = WeightedRandomSampler(
@@ -1122,6 +1128,8 @@ def build_argparser():
     )
     parser.add_argument("--master_manifest_csv", type=str, default=MASTER_MANIFEST_CSV)
     parser.add_argument("--no_pretrained", action="store_true")
+    parser.add_argument("--learning_rate", type=float, default=LR)
+    parser.add_argument("--note", type=str, default="", help="Optional note to include in the run tag")
     return parser
 
 
@@ -1130,7 +1138,7 @@ def main():
 
     model_name = normalize_model_name(args.model_name)
     modality = args.modality
-
+    LR = args.learning_rate
     set_seed(RANDOM_SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Device:", device)
@@ -1149,15 +1157,23 @@ def main():
     if str(UNFREEZE_MODE).upper().startswith("LLRD"):
         llrd_tag = f"_LRMul{fmt(BACKBONE_LR_MULT)}_LRDec{fmt(LLRD_DECAY)}"
 
+    from datetime import datetime
+    time_tag= datetime.now().strftime("%m%d_%H%M%S")
+    import re
+    clean_note = re.sub(r"[^A-Za-z0-9._-]+", "_", args.note.strip()).strip("_")
+    note_tag = f"{clean_note}_" if clean_note else ""
+    
     run_tag = (
-        f"BS{BATCH_SIZE}"
-        f"_EP{NUM_EPOCHS}"
+        f"{note_tag}"
+        f"{time_tag}_"
+        f"{UNFREEZE_MODE}"
+        f"_BS{BATCH_SIZE}"
         f"_LR{fmt(LR)}"
         f"_WD{fmt(WEIGHT_DECAY)}"
-        f"_{UNFREEZE_MODE}"
         f"{llrd_tag}"
         f"_FL{fmt(FOCAL_LOSS_ALPHA[modality][0])}_{fmt(FOCAL_LOSS_ALPHA[modality][1])}_{fmt(FOCAL_LOSS_GAMMA)}"
         f"{ws_tag}"
+        f"_EP{NUM_EPOCHS}"
     )
 
     ckpt_run_dir     = os.path.join(CHECKPOINT_ROOT,      model_name, modality, run_tag)
