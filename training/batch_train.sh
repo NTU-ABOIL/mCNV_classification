@@ -1,48 +1,35 @@
-set -x
+#!/usr/bin/env bash
+set -euo pipefail
 
-python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT0 \
-    --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-    --note Phase1_log_grid_search --learning_rate 1e-4
-python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCTA3 \
-    --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-    --note Phase1_log_grid_search --learning_rate 1e-4
+SCRIPT="Swin_train_singlemode_oof.py"
+MANIFEST="../outputs/manifests/master_split/master_manifest_paired_5fold.csv"
+MODEL="swin_tiny"
+NOTE="Phase1_log_grid_search"
 
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT0 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 1e-5
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT0 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 3e-5
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT0 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 1e-4
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT0 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 3e-4
+MODALITIES=(
+  "OCT1"
+)
 
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCTA3 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 1e-5
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCTA3 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 3e-5
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCTA3 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 1e-4
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCTA3 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 3e-4
+LRS=(
+  "1e-5"
+  "3e-5"
+  "1e-4"
+  "3e-4"
+)
 
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT1 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 1e-5
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT1 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 3e-5
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT1 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 1e-4
-# python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT1 \
-#     --master_manifest_csv ../outputs/manifests/master_split/master_manifest_paired_5fold.csv \
-#     --note Phase1_log_grid_search --learning_rate 3e-4
+for MOD in "${MODALITIES[@]}"; do
+  for LR in "${LRS[@]}"; do
+    echo "=================================================================="
+    echo "[START] Model=${MODEL} | Modality=${MOD} | LR=${LR} | Note=${NOTE}"
+    echo "=================================================================="
 
+    python "${SCRIPT}" \
+      --model_name "${MODEL}" \
+      --modality "${MOD}" \
+      --master_manifest_csv "${MANIFEST}" \
+      --note "${NOTE}" \
+      --learning_rate "${LR}"
+
+    echo "[DONE]  Modality=${MOD} | LR=${LR}"
+  done
+done

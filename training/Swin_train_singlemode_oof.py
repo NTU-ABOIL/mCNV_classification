@@ -52,9 +52,15 @@ import torch.optim as optim
 
 from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from torchvision import transforms
-from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
+from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import (
+    roc_auc_score,
+    average_precision_score,
+    precision_recall_curve,
+    precision_recall_fscore_support,
+    roc_curve,
+)
 
 from tqdm import tqdm
 
@@ -62,18 +68,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-try:
-    from training.model_factory import (
-        create_model,
-        normalize_model_name,
-        get_backbone_name,
-    )
-except Exception:
-    from Swin_model_factory import (
-        create_model,
-        normalize_model_name,
-        get_backbone_name,
-    )
+
+from Swin_model_factory import (
+    create_model,
+    normalize_model_name,
+    get_backbone_name,
+)
 
 
 # deterministic
@@ -156,6 +156,8 @@ USE_TEMPERATURE_SCALING = True
 EARLY_STOPPING_PATIENCE = 20
 EARLY_STOP_MIN_DELTA = 1e-4
 
+# composite score
+COMPOSITE_BCE_LAMBDA = 0.25 # 0.15–0.25 ranking (ROC-AUC) for downstreaming stacking, and 0.35–0.50 for stronger penalty against noisy or miscalibrated probabilities (val_bce)
 
 # ===================== UTILS =====================
 def ensure_dir(path: str):
@@ -207,15 +209,13 @@ def init_metrics_csv(csv_path: str):
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow([
-            "epoch",
-            "lr_max",
-            "lr_min",
-            "train_focal_loss",
-            "train_bce",
-            "train_acc",
-            "val_bce",
-            "val_acc",
-            "val_auc",
+            "epoch", "lr_max", "lr_min",
+            "train_focal_loss", "train_bce", "train_acc",
+            "val_bce", "val_acc", "val_auc", "val_pr_auc", 
+            "val_prec_05", "val_rec_05", "val_f1_05",
+            "val_thr_f1", "val_prec_opt", "val_rec_opt", "val_f1_opt",
+            "val_thr_youden",
+            "val_composite",
         ])
 
 
@@ -229,20 +229,22 @@ def append_metrics_csv(
     train_acc: float,
     val_bce: float,
     val_acc: float,
-    val_auc: float,
+    # val_auc: float,
+    val_composite: float,
+    m: dict,
 ):
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow([
-            int(epoch),
-            float(lr_max),
-            float(lr_min),
-            float(train_focal_loss),
-            float(train_bce),
-            float(train_acc),
-            float(val_bce),
-            float(val_acc),
-            float(val_auc),
+            int(epoch), float(lr_max), float(lr_min),
+            float(train_focal_loss), float(train_bce), float(train_acc),
+            float(val_bce), float(val_acc),
+            m["val_auc"], m["val_pr_auc"],
+            m["val_prec_05"], m["val_rec_05"], m["val_f1_05"],
+            m["val_thr_f1"], m["val_prec_opt"], m["val_rec_opt"], m["val_f1_opt"],
+            m["val_thr_youden"],
+            # float(val_auc),
+            float(val_composite),
         ])
 
 
@@ -446,6 +448,24 @@ def build_optimizer(
 
     raise ValueError(f"Unknown UNFREEZE_MODE={mode}")
 
+def log_optimizer_param_groups(model: nn.Module, optimizer: optim.Optimizer, logf):
+    id_to_name = {id(p): name for name, p in model.named_parameters()}
+    log(logf, "-" * 60)
+    log(logf, "[Optimizer Param Groups — Initial LR Check]")
+    for i, pg in enumerate(optimizer.param_groups):
+        names = [id_to_name.get(id(p), "unknown") for p in pg["params"]]
+        # Summarize top-level prefixes (e.g., head, layers.3, patch_embed, norm)
+        prefixes = sorted({
+            ".".join(n.split(".")[:2]) if n.startswith("layers.") else n.split(".")[0]
+            for n in names
+        })
+        n_params = sum(p.numel() for p in pg["params"])
+        log(
+            logf,
+            f"  Group {i:2d} | lr={pg['lr']:.3e} | wd={pg['weight_decay']:<5g} | "
+            f"tensors={len(pg['params']):3d} | params={n_params:9,d} | layers={prefixes}"
+        )
+    log(logf, "-" * 60)
 
 # ===================== TEMPERATURE SCALING =====================
 def calibrate_temperature(val_loader, model, device):
@@ -590,6 +610,65 @@ def build_fold_dfs(df: pd.DataFrame, fold_id: int):
 
     return train_df, val_df, test_df
 
+def compute_composite_score(val_auc: float, val_bce: float, bce_lambda: float = COMPOSITE_BCE_LAMBDA) -> float:
+    if not np.isfinite(val_auc) or not np.isfinite(val_bce):
+        return float("-inf")
+    return float(val_auc) - float(bce_lambda) * float(val_bce)
+
+def compute_val_metrics(labels, probs) -> dict:
+    y_true = np.asarray(labels, dtype=np.int64)
+    y_prob = np.asarray(probs, dtype=np.float64)
+
+    # 1. Threshold-free ranking metrics
+    val_auc = safe_auc(y_true, y_prob)
+
+    try:
+        val_pr_auc = float(average_precision_score(y_true, y_prob))
+        if not np.isfinite(val_pr_auc):
+            val_pr_auc = 0.0
+    except Exception:
+        val_pr_auc = 0.0
+
+    # 2. Fixed 0.5 threshold metrics
+    y_pred_05 = (y_prob >= 0.5).astype(np.int64)
+    prec_05, rec_05, f1_05, _ = precision_recall_fscore_support(
+        y_true, y_pred_05, average="binary", zero_division=0
+    )
+
+    # 3. F1-optimal threshold metrics (from PR curve)
+    prec_curve, rec_curve, pr_thrs = precision_recall_curve(y_true, y_prob)
+    if len(pr_thrs) > 0:
+        f1_curve = (2.0 * prec_curve[:-1] * rec_curve[:-1]) / (
+            prec_curve[:-1] + rec_curve[:-1] + 1e-12
+        )
+        best_idx = int(np.argmax(f1_curve))
+        thr_f1 = float(pr_thrs[best_idx])
+        prec_f1 = float(prec_curve[best_idx])
+        rec_f1 = float(rec_curve[best_idx])
+        f1_opt = float(f1_curve[best_idx])
+    else:
+        thr_f1, prec_f1, rec_f1, f1_opt = 0.5, float(prec_05), float(rec_05), float(f1_05)
+
+    # 4. Youden's J optimal threshold (max(TPR - FPR))
+    try:
+        fpr, tpr, roc_thrs = roc_curve(y_true, y_prob)
+        j_idx = int(np.argmax(tpr - fpr))
+        thr_youden = float(roc_thrs[j_idx])
+    except Exception:
+        thr_youden = 0.5
+
+    return {
+        "val_auc": float(val_auc),
+        "val_pr_auc": float(val_pr_auc),
+        "val_prec_05": float(prec_05),
+        "val_rec_05": float(rec_05),
+        "val_f1_05": float(f1_05),
+        "val_thr_f1": float(thr_f1),
+        "val_prec_opt": float(prec_f1),
+        "val_rec_opt": float(rec_f1),
+        "val_f1_opt": float(f1_opt),
+        "val_thr_youden": float(thr_youden),
+    }
 
 # ===================== TRAIN ONE FOLD =====================
 def train_one_fold(
@@ -712,14 +791,15 @@ def train_one_fold(
     optimizer = build_optimizer(
         model=model,
         model_name=model_name,
-        lr=LR,
+        lr=args.learning_rate,
         weight_decay=WEIGHT_DECAY,
         unfreeze_mode=UNFREEZE_MODE,
         backbone_lr_mult=BACKBONE_LR_MULT,
         llrd_decay=LLRD_DECAY,
     )
-
-    scheduler = CosineAnnealingWarmRestarts(optimizer, T_0=40, T_mult=2)
+    if fold_num == 1:
+        log_optimizer_param_groups(model, optimizer, logf)
+    scheduler = CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=args.learning_rate * 0.01)
 
     history = {
         "train_focal_loss": [],
@@ -731,7 +811,8 @@ def train_one_fold(
     }
 
     best_val_oof_df = None
-    best_key = float("inf")
+    best_score = float("-inf")
+    best_val_bce = float("inf")
     best_val_auc = 0.0
     best_epoch = -1
     patience = 0
@@ -740,7 +821,7 @@ def train_one_fold(
         logf,
         f"Start Fold {fold_num} | MODEL={model_name}({get_backbone_name(model_name)}) "
         f"MODALITY={modality} BS={BATCH_SIZE} EP={NUM_EPOCHS} "
-        f"LR={LR} WD={WEIGHT_DECAY} "
+        f"LR={args.learning_rate} WD={WEIGHT_DECAY} "
         f"UNFREEZE_MODE={UNFREEZE_MODE} "
         f"FocalAlpha={FOCAL_LOSS_ALPHA[modality]} FocalGamma={FOCAL_LOSS_GAMMA}"
     )
@@ -773,8 +854,6 @@ def train_one_fold(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
                 optimizer.step()
 
-                scheduler.step(ep + batch_idx / num_batches)
-
                 with torch.no_grad():
                     bs = y.size(0)
                     train_focal_sum += float(loss.item()) * bs
@@ -792,6 +871,10 @@ def train_one_fold(
                     "acc": f"{train_corr / max(1, train_tot):.4f}",
                 })
 
+            lrs = [pg["lr"] for pg in optimizer.param_groups]
+            lr_max = max(lrs)
+            lr_min = min(lrs)
+            scheduler.step()
             train_focal_loss = train_focal_sum / max(1, train_tot)
             train_bce_loss = train_bce_sum / max(1, train_tot)
             train_acc = train_corr / max(1, train_tot)
@@ -828,8 +911,8 @@ def train_one_fold(
 
             val_bce = val_bce_sum / max(1, val_tot)
             val_acc = val_corr / max(1, val_tot)
-            val_auc = safe_auc(labels, probs)
-
+            val_m=compute_val_metrics(labels, probs)
+            val_auc = val_m["val_auc"]
             history["train_focal_loss"].append(train_focal_loss)
             history["train_bce"].append(train_bce_loss)
             history["train_acc"].append(train_acc)
@@ -837,9 +920,8 @@ def train_one_fold(
             history["val_acc"].append(val_acc)
             history["val_auc"].append(val_auc)
 
-            lrs = [pg["lr"] for pg in optimizer.param_groups]
-            lr_max = max(lrs)
-            lr_min = min(lrs)
+
+            comp_score = compute_composite_score(val_auc, val_bce, COMPOSITE_BCE_LAMBDA)
 
             append_metrics_csv(
                 metrics_csv_path,
@@ -851,7 +933,8 @@ def train_one_fold(
                 train_acc=train_acc,
                 val_bce=val_bce,
                 val_acc=val_acc,
-                val_auc=val_auc,
+                val_composite=comp_score,
+                m=val_m,
             )
 
             log(
@@ -859,12 +942,11 @@ def train_one_fold(
                 f"[Epoch {ep+1}] "
                 f"lr_max={lr_max:.6g} lr_min={lr_min:.6g} "
                 f"train_focal={train_focal_loss:.6f} "
-                f"train_bce={train_bce_loss:.6f} "
-                f"train_acc={train_acc:.4f} "
-                f"val_bce={val_bce:.6f} "
-                f"val_acc={val_acc:.4f} val_auc={val_auc:.4f}"
+                f"train_bce={train_bce_loss:.4f} val_bce={val_bce:.4f} "
+                f"val_auc={val_m['val_auc']:.4f} val_pr_auc={val_m['val_pr_auc']:.4f} "
+                f"F1@0.5={val_m['val_f1_05']:.4f} (P={val_m['val_prec_05']:.4f}, R={val_m['val_rec_05']:.4f}) "
+                f"F1@opt={val_m['val_f1_opt']:.4f} (thr={val_m['val_thr_f1']:.3f})"
             )
-
             # always save latest
             torch.save(
                 {
@@ -877,14 +959,12 @@ def train_one_fold(
                 },
                 checkpoint_last_path
             )
+            improved = (comp_score - best_score) > EARLY_STOP_MIN_DELTA
 
-            improved = (best_key - val_bce) > EARLY_STOP_MIN_DELTA
-            tie = abs(best_key - val_bce) <= EARLY_STOP_MIN_DELTA
-            better_auc_on_tie = tie and (val_auc > best_val_auc)
-
-            if improved or better_auc_on_tie:
-                best_key = val_bce
+            if improved:
+                best_score = comp_score
                 best_val_auc = val_auc
+                best_val_bce = val_bce
                 best_epoch = ep + 1
                 patience = 0
 
@@ -894,8 +974,8 @@ def train_one_fold(
                         "best_epoch": best_epoch,
                         "model_state_dict": model.state_dict(),
                         "optimizer_state_dict": optimizer.state_dict(),
-                        "val_key_metric": float(best_key),
-                        "val_nll": float(val_bce),
+                        "val_key_metric": float(best_score),
+                        "val_nll": float(best_val_bce),
                         "val_acc": float(val_acc),
                         "val_auc": float(val_auc),
                         "fold": fold_num,
@@ -913,8 +993,8 @@ def train_one_fold(
 
                 log(
                     logf,
-                    f"[NEW_BEST] epoch={best_epoch} val_bce={val_bce:.6f} "
-                    f"val_acc={val_acc:.4f} val_auc={val_auc:.4f}"
+                    f"[NEW_BEST] epoch={best_epoch} comp_score={comp_score:.6f} "
+                    f"val_acc={val_acc:.4f} val_bce={val_bce:.6f} val_auc={val_auc:.4f}"
                 )
             else:
                 patience += 1
@@ -997,7 +1077,8 @@ def train_one_fold(
             "val_exam_units": int(len(val_df)),
             "train_patients": int(train_df["patient_id"].nunique()),
             "val_patients": int(val_df["patient_id"].nunique()),
-            "best_val_bce": float(best_key),
+            "best_score": float(best_score),
+            "best_val_bce": float(best_val_bce),
             "best_val_auc": float(best_val_auc),
             "best_epoch": int(best_epoch),
             "temperature": float(t_star),
@@ -1015,7 +1096,8 @@ def train_one_fold(
 
         return {
             "fold": fold_num,
-            "best_val_key": float(best_key),
+            "best_score": float(best_score),
+            "best_val_key": float(best_val_bce),
             "best_val_auc": float(best_val_auc),
             "best_epoch": int(best_epoch),
             "temperature": float(t_star),
@@ -1089,6 +1171,7 @@ def save_training_summary(summary: dict, train_run_dir: str):
         for r in summary["fold_results"]:
             f.write(
                 f"Fold {r['fold']}: "
+                f"best_score={r['best_score']:.6f}, "
                 f"best_val_bce={r['best_val_key']:.6f}, "
                 f"best_val_auc={r['best_val_auc']:.4f}, "
                 f"best_epoch={r['best_epoch']}, "
@@ -1096,10 +1179,12 @@ def save_training_summary(summary: dict, train_run_dir: str):
             )
 
         if len(summary["fold_results"]) > 1:
+            vals_score = [x["best_score"] for x in summary["fold_results"]]
             vals_bce = [x["best_val_key"] for x in summary["fold_results"]]
             vals_auc = [x["best_val_auc"] for x in summary["fold_results"]]
             f.write("\nAVERAGE PERFORMANCE\n")
             f.write("-" * 40 + "\n")
+            f.write(f"comp_score: {np.mean(vals_score):.6f} (±{np.std(vals_score):.6f})\n")
             f.write(f"val_bce: {np.mean(vals_bce):.6f} (±{np.std(vals_bce):.6f})\n")
             f.write(f"val_auc: {np.mean(vals_auc):.4f} (±{np.std(vals_auc):.4f})\n")
 
@@ -1252,10 +1337,10 @@ def main():
 
         fold_results.append(res)
 
-    # choose best fold by val_bce
+    # choose best fold by composite score (val_auc - lambda * val_bce)
     best_fold_num = None
     if len(fold_results) > 0:
-        best = min(fold_results, key=lambda r: r["best_val_key"])
+        best = max(fold_results, key=lambda r: r["best_score"] if "best_score" in r else float("-inf"))
         best_fold_num = best["fold"]
 
         src_ckpt = os.path.join(ckpt_run_dir, "Kfold", f"fold{best_fold_num}")
