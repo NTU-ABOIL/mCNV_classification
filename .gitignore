@@ -10,4 +10,9 @@ outputs/
 *.log
 *.txt
 *.png
+*.safetensors
 .venv_Swin/
+Multimodal_outputs/
+EffNetB0_outputs/
+VGG16_outputs/
+Multimodal_outputs/

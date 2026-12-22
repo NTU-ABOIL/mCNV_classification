@@ -27,20 +27,22 @@ outputs/oof_predictions/
 
 Terminal
 -------
-python train_singlemode_oof.py --model_name swin_tiny --modality OCT0
-python train_singlemode_oof.py --model_name swin_tiny --modality OCT1
-python train_singlemode_oof.py --model_name swin_tiny --modality OCTA3
+python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT0
+python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCT1
+python Swin_train_singlemode_oof.py --model_name swin_tiny --modality OCTA3
 """
 
 import os
 import gc
+import re
 import csv
 import json
+import math
 import time
 import random
 import shutil
 import argparse
-from typing import Dict, List, Tuple
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -48,11 +50,11 @@ from PIL import Image
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 
 from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from torchvision import transforms
-from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from sklearn.metrics import (
     roc_auc_score,
@@ -107,9 +109,9 @@ SINGLE_FOLD_INDEX = 1  # 1-based fold index if EXECUTE_SINGLE_FOLD=True
 BATCH_SIZE = 16
 NUM_EPOCHS = 100
 LR = 2e-6
-WEIGHT_DECAY = 0.05 # original 0.01 or 0.05 (seems bad)
+WEIGHT_DECAY = 0.05  # original 0.01 or 0.05 (seems bad)
 GRAD_CLIP = 1.0
-DROP_RATE = 0.2 # original 0.0
+DROP_RATE = 0.2  # original 0.0
 
 # optimizer / unfreeze
 UNFREEZE_MODE = "LLRD_FULL"   # FIXED_BACKBONE / FULL_FINETUNE / LLRD_FULL
@@ -157,7 +159,8 @@ EARLY_STOPPING_PATIENCE = 20
 EARLY_STOP_MIN_DELTA = 1e-4
 
 # composite score
-COMPOSITE_BCE_LAMBDA = 0.25 # 0.15–0.25 ranking (ROC-AUC) for downstreaming stacking, and 0.35–0.50 for stronger penalty against noisy or miscalibrated probabilities (val_bce)
+COMPOSITE_BCE_LAMBDA = 0.25  # 0.15–0.25 ranking (ROC-AUC) for downstream stacking; 0.35–0.50 for stronger val_bce penalty
+
 
 # ===================== UTILS =====================
 def ensure_dir(path: str):
@@ -211,7 +214,7 @@ def init_metrics_csv(csv_path: str):
         w.writerow([
             "epoch", "lr_max", "lr_min",
             "train_focal_loss", "train_bce", "train_acc",
-            "val_bce", "val_acc", "val_auc", "val_pr_auc", 
+            "val_bce", "val_acc", "val_auc", "val_pr_auc",
             "val_prec_05", "val_rec_05", "val_f1_05",
             "val_thr_f1", "val_prec_opt", "val_rec_opt", "val_f1_opt",
             "val_thr_youden",
@@ -229,7 +232,6 @@ def append_metrics_csv(
     train_acc: float,
     val_bce: float,
     val_acc: float,
-    # val_auc: float,
     val_composite: float,
     m: dict,
 ):
@@ -243,7 +245,6 @@ def append_metrics_csv(
             m["val_prec_05"], m["val_rec_05"], m["val_f1_05"],
             m["val_thr_f1"], m["val_prec_opt"], m["val_rec_opt"], m["val_f1_opt"],
             m["val_thr_youden"],
-            # float(val_auc),
             float(val_composite),
         ])
 
@@ -314,7 +315,7 @@ class ManifestImageDataset(Dataset):
 
 # ===================== LOSSES =====================
 class FocalBCELoss(nn.Module):
-    def __init__(self, alpha=None, gamma=2.0, eps=1e-7):
+    def __init__(self, alpha=None, gamma=2.0, label_smoothing=0.0):
         super().__init__()
         if alpha is None:
             self.alpha_neg, self.alpha_pos = 1.0, 1.0
@@ -322,21 +323,31 @@ class FocalBCELoss(nn.Module):
             self.alpha_neg = float(alpha[0])
             self.alpha_pos = float(alpha[1])
         self.gamma = float(gamma)
-        self.eps = float(eps)
+        self.label_smoothing = float(label_smoothing)
+        if not (0.0 <= self.label_smoothing < 0.5):
+            raise ValueError(f"label_smoothing must be in [0, 0.5); got {self.label_smoothing}")
 
     def forward(self, logits, targets):
         if logits.ndim != 2 or logits.size(1) != 1:
             raise ValueError("FocalBCELoss expects logits shape [B,1].")
 
-        t = targets.view(-1, 1).float()
-        p = torch.sigmoid(logits).clamp(self.eps, 1.0 - self.eps)
+        t_hard = targets.view(-1, 1).float()
+        bce_hard = F.binary_cross_entropy_with_logits(logits, t_hard, reduction="none")
 
-        bce = -(t * torch.log(p) + (1.0 - t) * torch.log(1.0 - p))
-        alpha = t * self.alpha_pos + (1.0 - t) * self.alpha_neg
-        pt = p * t + (1.0 - p) * (1.0 - t)
-        focal = (1.0 - pt).pow(self.gamma)
+        if self.label_smoothing > 0.0:
+            t_smooth = t_hard * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
+            bce_loss = F.binary_cross_entropy_with_logits(logits, t_smooth, reduction="none")
+        else:
+            bce_loss = bce_hard
 
-        return (alpha * focal * bce).mean()
+        alpha_t = t_hard * self.alpha_pos + (1.0 - t_hard) * self.alpha_neg
+        if self.gamma > 0.0:
+            pt = torch.exp(-bce_hard)
+            focal_factor = (1.0 - pt).clamp_min(1e-7).pow(self.gamma)
+        else:
+            focal_factor = 1.0
+
+        return (alpha_t * focal_factor * bce_loss).mean()
 
 
 # ===================== MODEL / OPTIMIZER =====================
@@ -372,13 +383,15 @@ def apply_unfreeze_mode(model: nn.Module, mode: str):
         raise ValueError(f"Unknown UNFREEZE_MODE={mode}")
 
 
-def is_no_weight_decay(name: str, param: torch.Tensor) -> bool:
-    if name.endswith(".bias"):
-        return True
-    if param.ndim == 1:
+def is_no_weight_decay(name: str, param: torch.Tensor, swin_no_wd_pos: bool = False) -> bool:
+    if name.endswith(".bias") or param.ndim == 1:
         return True
     lname = name.lower()
     if "norm" in lname or "bn" in lname:
+        return True
+    if swin_no_wd_pos and (
+        "relative_position_bias_table" in lname or "absolute_pos_embed" in lname
+    ):
         return True
     return False
 
@@ -407,6 +420,7 @@ def build_optimizer(
     unfreeze_mode: str,
     backbone_lr_mult: float,
     llrd_decay: float,
+    swin_no_wd_pos: bool = False,
 ):
     mode = str(unfreeze_mode).upper()
 
@@ -434,10 +448,10 @@ def build_optimizer(
             else:
                 lid = swin_layer_id_from_name(name)
                 pg_lr = lr * backbone_lr_mult * (llrd_decay ** (max_backbone_id - lid))
-                if 0>lid or lid > max_backbone_id:
+                if 0 > lid or lid > max_backbone_id:
                     raise ValueError(f"Unexpected layer_id={lid} for {name}")
 
-            pg_wd = 0.0 if is_no_weight_decay(name, p) else weight_decay
+            pg_wd = 0.0 if is_no_weight_decay(name, p, swin_no_wd_pos=swin_no_wd_pos) else weight_decay
             key = (pg_lr, pg_wd)
 
             if key not in groups:
@@ -448,13 +462,33 @@ def build_optimizer(
 
     raise ValueError(f"Unknown UNFREEZE_MODE={mode}")
 
+
+def build_warmup_cosine_scheduler(
+    optimizer: optim.Optimizer,
+    num_epochs: int,
+    warmup_epochs: int = 0,
+    min_lr_ratio: float = 0.01,
+    start_factor: float = 0.1,
+):
+    warmup_ep = int(max(0, min(warmup_epochs, max(0, num_epochs - 1))))
+
+    def lr_lambda(epoch: int) -> float:
+        if warmup_ep > 0 and epoch < warmup_ep:
+            return start_factor + (1.0 - start_factor) * (epoch / float(warmup_ep))
+        progress = (epoch - warmup_ep) / float(max(1, num_epochs - warmup_ep))
+        progress = min(max(progress, 0.0), 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
 def log_optimizer_param_groups(model: nn.Module, optimizer: optim.Optimizer, logf):
     id_to_name = {id(p): name for name, p in model.named_parameters()}
     log(logf, "-" * 60)
     log(logf, "[Optimizer Param Groups — Initial LR Check]")
     for i, pg in enumerate(optimizer.param_groups):
         names = [id_to_name.get(id(p), "unknown") for p in pg["params"]]
-        # Summarize top-level prefixes (e.g., head, layers.3, patch_embed, norm)
         prefixes = sorted({
             ".".join(n.split(".")[:2]) if n.startswith("layers.") else n.split(".")[0]
             for n in names
@@ -466,6 +500,7 @@ def log_optimizer_param_groups(model: nn.Module, optimizer: optim.Optimizer, log
             f"tensors={len(pg['params']):3d} | params={n_params:9,d} | layers={prefixes}"
         )
     log(logf, "-" * 60)
+
 
 # ===================== TEMPERATURE SCALING =====================
 def calibrate_temperature(val_loader, model, device):
@@ -610,10 +645,12 @@ def build_fold_dfs(df: pd.DataFrame, fold_id: int):
 
     return train_df, val_df, test_df
 
+
 def compute_composite_score(val_auc: float, val_bce: float, bce_lambda: float = COMPOSITE_BCE_LAMBDA) -> float:
     if not np.isfinite(val_auc) or not np.isfinite(val_bce):
         return float("-inf")
     return float(val_auc) - float(bce_lambda) * float(val_bce)
+
 
 def compute_val_metrics(labels, probs) -> dict:
     y_true = np.asarray(labels, dtype=np.int64)
@@ -670,6 +707,66 @@ def compute_val_metrics(labels, probs) -> dict:
         "val_thr_youden": float(thr_youden),
     }
 
+
+def resolve_loss_sampler_cfg(modality: str, args):
+    if args.no_ws and args.ws_pos is not None:
+        raise ValueError("Cannot pass both --no_ws and --ws_pos.")
+    if not USE_WEIGHTED_SAMPLER and args.ws_pos is not None:
+        raise ValueError("USE_WEIGHTED_SAMPLER is False; cannot apply --ws_pos.")
+
+    focal_gamma = float(FOCAL_LOSS_GAMMA if args.gamma is None else args.gamma)
+    if focal_gamma < 0.0:
+        raise ValueError(f"--gamma must be >= 0; got {focal_gamma}")
+
+    if args.alpha_pos is None:
+        focal_alpha = [float(x) for x in FOCAL_LOSS_ALPHA[modality]]
+    elif args.alpha_pos == 1.0:
+        focal_alpha = [1.0, 1.0]
+    elif 0.0 < args.alpha_pos < 1.0:
+        focal_alpha = [round(1.0 - args.alpha_pos, 6), float(args.alpha_pos)]
+    else:
+        raise ValueError(f"--alpha_pos must be in (0, 1]; got {args.alpha_pos}")
+
+    use_ws = USE_WEIGHTED_SAMPLER and (not args.no_ws)
+    if args.ws_pos is None:
+        sample_weights = [float(x) for x in MANUAL_SAMPLE_WEIGHTS[modality]]
+    else:
+        if args.ws_pos <= 0.0:
+            raise ValueError(f"--ws_pos must be > 0; got {args.ws_pos}")
+        sample_weights = [float(MANUAL_SAMPLE_WEIGHTS[modality][0]), float(args.ws_pos)]
+
+    return focal_alpha, focal_gamma, use_ws, sample_weights
+
+
+def validate_args(args):
+    if args.learning_rate <= 0.0:
+        raise ValueError(f"--learning_rate must be > 0; got {args.learning_rate}")
+    if args.warmup_epochs < 0:
+        raise ValueError(f"--warmup_epochs must be >= 0; got {args.warmup_epochs}")
+    if args.grad_accum < 1:
+        raise ValueError(f"--grad_accum must be >= 1; got {args.grad_accum}")
+    if not (0.0 <= args.label_smoothing < 0.5):
+        raise ValueError(f"--label_smoothing must be in [0, 0.5); got {args.label_smoothing}")
+    if args.weight_decay < 0.0:
+        raise ValueError(f"--weight_decay must be >= 0; got {args.weight_decay}")
+    if not (0.0 <= args.drop_rate < 1.0):
+        raise ValueError(f"--drop_rate must be in [0, 1); got {args.drop_rate}")
+    if not (0.0 <= args.drop_path_rate < 1.0):
+        raise ValueError(f"--drop_path_rate must be in [0, 1); got {args.drop_path_rate}")
+    if args.llrd_decay <= 0.0:
+        raise ValueError(f"--llrd_decay must be > 0; got {args.llrd_decay}")
+    if args.backbone_lr_mult <= 0.0:
+        raise ValueError(f"--backbone_lr_mult must be > 0; got {args.backbone_lr_mult}")
+    if args.bce_lambda < 0.0:
+        raise ValueError(f"--bce_lambda must be >= 0; got {args.bce_lambda}")
+    if args.patience < 1:
+        raise ValueError(f"--patience must be >= 1; got {args.patience}")
+    if not (0.0 < args.crop_scale_min <= 1.0):
+        raise ValueError(f"--crop_scale_min must be in (0, 1]; got {args.crop_scale_min}")
+    if args.rotation_deg < 0.0:
+        raise ValueError(f"--rotation_deg must be >= 0; got {args.rotation_deg}")
+
+
 # ===================== TRAIN ONE FOLD =====================
 def train_one_fold(
     fold_num: int,
@@ -697,6 +794,7 @@ def train_one_fold(
     checkpoint_last_path = os.path.join(ckpt_fold_dir, "checkpoint_last.pth")
 
     init_metrics_csv(metrics_csv_path)
+    focal_alpha, focal_gamma, use_ws, sample_weights = resolve_loss_sampler_cfg(modality, args)
 
     tf_val = transforms.Compose([
         transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -704,14 +802,22 @@ def train_one_fold(
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
 
-    tf_train = transforms.Compose([
-        transforms.RandomResizedCrop(IMG_SIZE, scale=(0.85, 1.0), ratio=(0.98, 1.02)),
+    tf_ops = [
+        transforms.RandomResizedCrop(
+            IMG_SIZE,
+            scale=(args.crop_scale_min, 1.0),
+            ratio=(0.98, 1.02),
+        ),
         transforms.RandomHorizontalFlip(0.5),
-        transforms.RandomRotation(5),
-        transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0)),
+        transforms.RandomRotation(args.rotation_deg),
+    ]
+    if not args.no_blur:
+        tf_ops.append(transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0)))
+    tf_ops.extend([
         transforms.ToTensor(),
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
+    tf_train = transforms.Compose(tf_ops)
 
     train_set = ManifestImageDataset(train_df, modality=modality, transform=tf_train)
     val_set = ManifestImageDataset(val_df, modality=modality, transform=tf_val)
@@ -737,9 +843,9 @@ def train_one_fold(
         for k in val_df["exam_key"].astype(str).tolist():
             f.write(k + "\n")
 
-    if USE_WEIGHTED_SAMPLER:
+    if use_ws:
         train_targets = train_df["y_true"].astype(int).to_numpy()
-        cls_w = torch.as_tensor(MANUAL_SAMPLE_WEIGHTS[modality], dtype=torch.double)
+        cls_w = torch.as_tensor(sample_weights, dtype=torch.double)
         tr_targets_t = torch.tensor(train_targets, dtype=torch.long)
         sample_w = cls_w[tr_targets_t].double().cpu()
 
@@ -780,26 +886,39 @@ def train_one_fold(
         model_name=model_name,
         num_classes=1,
         pretrained=not args.no_pretrained,
-        drop_rate=DROP_RATE,
+        drop_rate=args.drop_rate,
+        drop_path_rate=args.drop_path_rate,
     ).to(device)
 
     apply_unfreeze_mode(model, UNFREEZE_MODE)
 
-    focal = FocalBCELoss(alpha=FOCAL_LOSS_ALPHA[modality], gamma=FOCAL_LOSS_GAMMA)
+    focal = FocalBCELoss(
+        alpha=focal_alpha,
+        gamma=focal_gamma,
+        label_smoothing=args.label_smoothing,
+    )
     bce = nn.BCEWithLogitsLoss()
 
     optimizer = build_optimizer(
         model=model,
         model_name=model_name,
         lr=args.learning_rate,
-        weight_decay=WEIGHT_DECAY,
+        weight_decay=args.weight_decay,
         unfreeze_mode=UNFREEZE_MODE,
-        backbone_lr_mult=BACKBONE_LR_MULT,
-        llrd_decay=LLRD_DECAY,
+        backbone_lr_mult=args.backbone_lr_mult,
+        llrd_decay=args.llrd_decay,
+        swin_no_wd_pos=args.swin_no_wd_pos,
     )
     if fold_num == 1:
         log_optimizer_param_groups(model, optimizer, logf)
-    scheduler = CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=args.learning_rate * 0.01)
+
+    scheduler = build_warmup_cosine_scheduler(
+        optimizer=optimizer,
+        num_epochs=NUM_EPOCHS,
+        warmup_epochs=args.warmup_epochs,
+    )
+
+    grad_accum = max(1, int(args.grad_accum))
 
     history = {
         "train_focal_loss": [],
@@ -820,10 +939,15 @@ def train_one_fold(
     log(
         logf,
         f"Start Fold {fold_num} | MODEL={model_name}({get_backbone_name(model_name)}) "
-        f"MODALITY={modality} BS={BATCH_SIZE} EP={NUM_EPOCHS} "
-        f"LR={args.learning_rate} WD={WEIGHT_DECAY} "
-        f"UNFREEZE_MODE={UNFREEZE_MODE} "
-        f"FocalAlpha={FOCAL_LOSS_ALPHA[modality]} FocalGamma={FOCAL_LOSS_GAMMA}"
+        f"| WS={sample_weights if use_ws else 'off'} "
+        f"MODALITY={modality} BS={BATCH_SIZE} GA={grad_accum}(eff={BATCH_SIZE * grad_accum}) "
+        f"EP={NUM_EPOCHS} WU={args.warmup_epochs} "
+        f"LR={args.learning_rate} WD={args.weight_decay} NoPosWD={args.swin_no_wd_pos} "
+        f"DR={args.drop_rate} DP={args.drop_path_rate} "
+        f"UNFREEZE_MODE={UNFREEZE_MODE}(mul={args.backbone_lr_mult}, dec={args.llrd_decay}) "
+        f"FocalAlpha={focal_alpha} FocalGamma={focal_gamma} LS={args.label_smoothing} "
+        f"Blur={not args.no_blur} CropMin={args.crop_scale_min} Rot={args.rotation_deg} "
+        f"Lam={args.bce_lambda} Pat={args.patience} Seed={args.seed}"
     )
 
     try:
@@ -836,6 +960,8 @@ def train_one_fold(
             train_tot = 0
 
             num_batches = max(1, len(train_loader))
+            optimizer.zero_grad(set_to_none=True)
+
             pbar = tqdm(
                 enumerate(train_loader),
                 total=num_batches,
@@ -846,17 +972,22 @@ def train_one_fold(
                 x = x.to(device, non_blocking=True)
                 y = y.to(device, non_blocking=True)
 
-                optimizer.zero_grad(set_to_none=True)
                 logits = model(x)
+                raw_loss = focal(logits, y)
 
-                loss = focal(logits, y)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
-                optimizer.step()
+                group_start = (batch_idx // grad_accum) * grad_accum
+                group_size = min(grad_accum, num_batches - group_start)
+                (raw_loss / float(group_size)).backward()
+
+                is_step = ((batch_idx + 1) % grad_accum == 0) or ((batch_idx + 1) == num_batches)
+                if is_step:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
 
                 with torch.no_grad():
                     bs = y.size(0)
-                    train_focal_sum += float(loss.item()) * bs
+                    train_focal_sum += float(raw_loss.item()) * bs
 
                     train_bce_batch = bce(logits.detach(), y.float().view(-1, 1))
                     train_bce_sum += float(train_bce_batch.item()) * bs
@@ -911,8 +1042,9 @@ def train_one_fold(
 
             val_bce = val_bce_sum / max(1, val_tot)
             val_acc = val_corr / max(1, val_tot)
-            val_m=compute_val_metrics(labels, probs)
+            val_m = compute_val_metrics(labels, probs)
             val_auc = val_m["val_auc"]
+
             history["train_focal_loss"].append(train_focal_loss)
             history["train_bce"].append(train_bce_loss)
             history["train_acc"].append(train_acc)
@@ -920,8 +1052,7 @@ def train_one_fold(
             history["val_acc"].append(val_acc)
             history["val_auc"].append(val_auc)
 
-
-            comp_score = compute_composite_score(val_auc, val_bce, COMPOSITE_BCE_LAMBDA)
+            comp_score = compute_composite_score(val_auc, val_bce, args.bce_lambda)
 
             append_metrics_csv(
                 metrics_csv_path,
@@ -947,6 +1078,7 @@ def train_one_fold(
                 f"F1@0.5={val_m['val_f1_05']:.4f} (P={val_m['val_prec_05']:.4f}, R={val_m['val_rec_05']:.4f}) "
                 f"F1@opt={val_m['val_f1_opt']:.4f} (thr={val_m['val_thr_f1']:.3f})"
             )
+
             # always save latest
             torch.save(
                 {
@@ -959,6 +1091,7 @@ def train_one_fold(
                 },
                 checkpoint_last_path
             )
+
             improved = (comp_score - best_score) > EARLY_STOP_MIN_DELTA
 
             if improved:
@@ -998,7 +1131,7 @@ def train_one_fold(
                 )
             else:
                 patience += 1
-                if patience >= EARLY_STOPPING_PATIENCE:
+                if patience >= args.patience:
                     log(logf, f"[early stop] Fold {fold_num} at epoch {ep+1}")
                     break
 
@@ -1024,6 +1157,7 @@ def train_one_fold(
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": cp.get("optimizer_state_dict"),
                 "temperature": float(t_star),
+                "val_key_metric": cp.get("val_key_metric"),
                 "val_nll_uncal": float(cp["val_nll"]),
                 "val_acc": float(cp["val_acc"]),
                 "val_auc": float(cp["val_auc"]),
@@ -1043,7 +1177,9 @@ def train_one_fold(
         if best_val_oof_df is not None:
             best_val_oof_df["temperature"] = float(t_star)
             best_val_oof_df["logit_calib"] = best_val_oof_df["logit_uncal"] / float(t_star)
-            best_val_oof_df["prob_calib"] = 1.0 / (1.0 + np.exp(-best_val_oof_df["logit_calib"]))
+            best_val_oof_df["prob_calib"] = 1.0 / (
+                1.0 + np.exp(-np.clip(best_val_oof_df["logit_calib"], -60.0, 60.0))
+            )
             best_val_oof_df["model_name"] = model_name
             best_val_oof_df["modality"] = modality
 
@@ -1153,17 +1289,23 @@ def save_training_summary(summary: dict, train_run_dir: str):
         f.write(f"Model: {cfg['model_name']} ({cfg['backbone_name']})\n")
         f.write(f"Modality: {cfg['modality']}\n")
         f.write(f"Num folds: {cfg['num_folds']}\n")
-        f.write(f"Batch size: {cfg['batch_size']}\n")
-        f.write(f"Epochs: {cfg['num_epochs']}\n")
+        f.write(f"Batch size: {cfg['batch_size']} (grad_accum={cfg.get('grad_accum', 1)}, eff={cfg.get('effective_batch_size', cfg['batch_size'])})\n")
+        f.write(f"Epochs: {cfg['num_epochs']} (warmup={cfg.get('warmup_epochs', 0)}, patience={cfg.get('patience', EARLY_STOPPING_PATIENCE)})\n")
         f.write(f"LR: {cfg['lr']}\n")
-        f.write(f"Weight decay: {cfg['weight_decay']}\n")
+        f.write(f"Weight decay: {cfg['weight_decay']} (swin_no_wd_pos={cfg.get('swin_no_wd_pos', False)})\n")
+        f.write(f"Drop rate: {cfg.get('drop_rate', DROP_RATE)} | Drop path rate: {cfg.get('drop_path_rate', 0.0)}\n")
         f.write(f"Weighted sampler: {cfg['weighted_sampler']}\n")
+        f.write(f"Sample weights: {cfg.get('sample_weights')}\n")
         f.write(f"Temperature scaling: {cfg['temperature_scaling']}\n")
         f.write(f"Unfreeze mode: {cfg['unfreeze_mode']}\n")
         f.write(f"Backbone LR mult: {cfg['backbone_lr_mult']}\n")
         f.write(f"LLRD decay: {cfg['llrd_decay']}\n")
         f.write(f"Focal alpha: {cfg['focal_alpha']}\n")
         f.write(f"Focal gamma: {cfg['focal_gamma']}\n")
+        f.write(f"Label smoothing: {cfg.get('label_smoothing', 0.0)}\n")
+        f.write(f"Augmentations: blur={not cfg.get('no_blur', False)}, crop_scale_min={cfg.get('crop_scale_min', 0.85)}, rotation_deg={cfg.get('rotation_deg', 5.0)}\n")
+        f.write(f"Composite BCE lambda: {cfg.get('bce_lambda', COMPOSITE_BCE_LAMBDA)}\n")
+        f.write(f"Seed: {cfg.get('seed', RANDOM_SEED)}\n")
         f.write(f"Run tag: {cfg['run_tag']}\n\n")
 
         f.write("FOLD RESULTS\n")
@@ -1215,16 +1357,54 @@ def build_argparser():
     parser.add_argument("--no_pretrained", action="store_true")
     parser.add_argument("--learning_rate", type=float, default=LR)
     parser.add_argument("--note", type=str, default="", help="Optional note to include in the run tag")
+    parser.add_argument("--gamma", type=float, default=None, help="Override FOCAL_LOSS_GAMMA (e.g., 0.0 for BCE)")
+    parser.add_argument(
+        "--alpha_pos",
+        type=float,
+        default=None,
+        help="Override focal alpha: (0, 1) sets [1-a, a]; 1.0 sets [1.0, 1.0] (unweighted BCE)",
+    )
+    parser.add_argument("--no_ws", action="store_true", help="Disable WeightedRandomSampler")
+    parser.add_argument("--ws_pos", type=float, default=None, help="Override positive class weight in MANUAL_SAMPLE_WEIGHTS")
+    # positive class weight "OCT0": 2.9, "OCT1": 2.8, "OCTA3": 2.6
+    parser.add_argument("--warmup_epochs", type=int, default=0, help="Linear warmup epochs before cosine decay")
+    parser.add_argument("--grad_accum", type=int, default=1, help="Gradient accumulation steps (eff BS = BATCH_SIZE * grad_accum)")
+    parser.add_argument("--label_smoothing", type=float, default=0.0, help="Binary label smoothing for train loss only")
+    parser.add_argument("--weight_decay", type=float, default=WEIGHT_DECAY)
+    parser.add_argument("--drop_rate", type=float, default=DROP_RATE)
+    parser.add_argument(
+        "--drop_path_rate",
+        type=float,
+        default=0.0,
+        help="Stochastic depth rate (swin_tiny / efficientnet_b0 only)",
+    )
+    parser.add_argument("--llrd_decay", type=float, default=LLRD_DECAY)
+    parser.add_argument("--backbone_lr_mult", type=float, default=BACKBONE_LR_MULT)
+    parser.add_argument("--bce_lambda", type=float, default=COMPOSITE_BCE_LAMBDA)
+    parser.add_argument("--patience", type=int, default=EARLY_STOPPING_PATIENCE)
+    parser.add_argument("--no_blur", action="store_true", help="Disable GaussianBlur in train transforms")
+    parser.add_argument("--crop_scale_min", type=float, default=0.85, help="Min scale for RandomResizedCrop")
+    parser.add_argument("--rotation_deg", type=float, default=5.0, help="Max degrees for RandomRotation")
+    parser.add_argument("--swin_no_wd_pos", action="store_true", help="Exclude pos_embed/rel_pos_bias_table from WD")
+    parser.add_argument("--seed", type=int, default=RANDOM_SEED)
     return parser
 
 
 def main():
     args = build_argparser().parse_args()
+    validate_args(args)
 
     model_name = normalize_model_name(args.model_name)
     modality = args.modality
-    LR = args.learning_rate
-    set_seed(RANDOM_SEED)
+    focal_alpha, focal_gamma, use_ws, sample_weights = resolve_loss_sampler_cfg(modality, args)
+
+    ws_tag = (
+        f"_WSon_{fmt(sample_weights[0])}_{fmt(sample_weights[1])}"
+        if use_ws else "_WSoff"
+    )
+
+    lr = args.learning_rate
+    set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Device:", device)
 
@@ -1233,31 +1413,51 @@ def main():
     train_valid_df = df[df["split_set"] == "train_valid"].copy()
     test_df = df[df["split_set"] == "test"].copy()
 
-    ws_tag = (
-        f"_WSon_{fmt(MANUAL_SAMPLE_WEIGHTS[modality][0])}_{fmt(MANUAL_SAMPLE_WEIGHTS[modality][1])}"
-        if USE_WEIGHTED_SAMPLER else "_WSoff"
-    )
-
     llrd_tag = ""
     if str(UNFREEZE_MODE).upper().startswith("LLRD"):
-        llrd_tag = f"_LRMul{fmt(BACKBONE_LR_MULT)}_LRDec{fmt(LLRD_DECAY)}"
+        llrd_tag = f"_LRMul{fmt(args.backbone_lr_mult)}_LRDec{fmt(args.llrd_decay)}"
 
-    from datetime import datetime
-    time_tag= datetime.now().strftime("%m%d_%H%M%S")
-    import re
+    extra_tag = ""
+    if args.drop_rate != DROP_RATE:
+        extra_tag += f"_DR{fmt(args.drop_rate)}"
+    if args.drop_path_rate > 0.0:
+        extra_tag += f"_DP{fmt(args.drop_path_rate)}"
+    if args.warmup_epochs > 0:
+        extra_tag += f"_WU{args.warmup_epochs}"
+    if args.grad_accum > 1:
+        extra_tag += f"_GA{args.grad_accum}"
+    if args.label_smoothing > 0.0:
+        extra_tag += f"_LS{fmt(args.label_smoothing)}"
+    if args.no_blur:
+        extra_tag += "_NoBlur"
+    if args.crop_scale_min != 0.85:
+        extra_tag += f"_Crp{fmt(args.crop_scale_min)}"
+    if args.rotation_deg != 5.0:
+        extra_tag += f"_Rot{fmt(args.rotation_deg)}"
+    if args.swin_no_wd_pos:
+        extra_tag += "_NoPosWD"
+    if args.bce_lambda != COMPOSITE_BCE_LAMBDA:
+        extra_tag += f"_Lam{fmt(args.bce_lambda)}"
+    if args.patience != EARLY_STOPPING_PATIENCE:
+        extra_tag += f"_Pat{args.patience}"
+    if args.seed != RANDOM_SEED:
+        extra_tag += f"_S{args.seed}"
+
+    time_tag = datetime.now().strftime("%m%d_%H%M%S")
     clean_note = re.sub(r"[^A-Za-z0-9._-]+", "_", args.note.strip()).strip("_")
     note_tag = f"{clean_note}_" if clean_note else ""
-    
+
     run_tag = (
         f"{note_tag}"
         f"{time_tag}_"
         f"{UNFREEZE_MODE}"
         f"_BS{BATCH_SIZE}"
-        f"_LR{fmt(LR)}"
-        f"_WD{fmt(WEIGHT_DECAY)}"
+        f"_LR{fmt(lr)}"
+        f"_WD{fmt(args.weight_decay)}"
         f"{llrd_tag}"
-        f"_FL{fmt(FOCAL_LOSS_ALPHA[modality][0])}_{fmt(FOCAL_LOSS_ALPHA[modality][1])}_{fmt(FOCAL_LOSS_GAMMA)}"
+        f"_FL{fmt(focal_alpha[0])}_{fmt(focal_alpha[1])}_{fmt(focal_gamma)}"
         f"{ws_tag}"
+        f"{extra_tag}"
         f"_EP{NUM_EPOCHS}"
     )
 
@@ -1278,18 +1478,33 @@ def main():
         "backbone_name": get_backbone_name(model_name),
         "modality": modality,
         "master_manifest_csv": args.master_manifest_csv,
+        "no_pretrained": bool(args.no_pretrained),
         "batch_size": BATCH_SIZE,
+        "grad_accum": int(args.grad_accum),
+        "effective_batch_size": int(BATCH_SIZE * args.grad_accum),
         "num_epochs": NUM_EPOCHS,
-        "lr": LR,
-        "weight_decay": WEIGHT_DECAY,
+        "warmup_epochs": int(args.warmup_epochs),
+        "lr": float(lr),
+        "weight_decay": float(args.weight_decay),
+        "swin_no_wd_pos": bool(args.swin_no_wd_pos),
         "grad_clip": GRAD_CLIP,
-        "weighted_sampler": USE_WEIGHTED_SAMPLER,
+        "drop_rate": float(args.drop_rate),
+        "drop_path_rate": float(args.drop_path_rate),
+        "weighted_sampler": use_ws,
+        "sample_weights": sample_weights if use_ws else None,
         "temperature_scaling": USE_TEMPERATURE_SCALING,
         "unfreeze_mode": UNFREEZE_MODE,
-        "backbone_lr_mult": BACKBONE_LR_MULT,
-        "llrd_decay": LLRD_DECAY,
-        "focal_alpha": FOCAL_LOSS_ALPHA[modality],
-        "focal_gamma": FOCAL_LOSS_GAMMA,
+        "backbone_lr_mult": float(args.backbone_lr_mult),
+        "llrd_decay": float(args.llrd_decay),
+        "focal_alpha": focal_alpha,
+        "focal_gamma": focal_gamma,
+        "label_smoothing": float(args.label_smoothing),
+        "no_blur": bool(args.no_blur),
+        "crop_scale_min": float(args.crop_scale_min),
+        "rotation_deg": float(args.rotation_deg),
+        "bce_lambda": float(args.bce_lambda),
+        "patience": int(args.patience),
+        "seed": int(args.seed),
         "train_valid_exam_units": int(len(train_valid_df)),
         "test_exam_units": int(len(test_df)),
         "train_valid_patients": int(train_valid_df["patient_id"].nunique()),
@@ -1367,18 +1582,33 @@ def main():
             "model_name": model_name,
             "backbone_name": get_backbone_name(model_name),
             "modality": modality,
+            "no_pretrained": bool(args.no_pretrained),
             "num_folds": NUM_FOLDS,
             "batch_size": BATCH_SIZE,
+            "grad_accum": int(args.grad_accum),
+            "effective_batch_size": int(BATCH_SIZE * args.grad_accum),
             "num_epochs": NUM_EPOCHS,
-            "lr": LR,
-            "weight_decay": WEIGHT_DECAY,
-            "weighted_sampler": USE_WEIGHTED_SAMPLER,
+            "warmup_epochs": int(args.warmup_epochs),
+            "lr": float(lr),
+            "weight_decay": float(args.weight_decay),
+            "swin_no_wd_pos": bool(args.swin_no_wd_pos),
+            "drop_rate": float(args.drop_rate),
+            "drop_path_rate": float(args.drop_path_rate),
+            "weighted_sampler": use_ws,
+            "sample_weights": sample_weights if use_ws else None,
             "temperature_scaling": USE_TEMPERATURE_SCALING,
             "unfreeze_mode": UNFREEZE_MODE,
-            "backbone_lr_mult": BACKBONE_LR_MULT,
-            "llrd_decay": LLRD_DECAY,
-            "focal_alpha": FOCAL_LOSS_ALPHA[modality],
-            "focal_gamma": FOCAL_LOSS_GAMMA,
+            "backbone_lr_mult": float(args.backbone_lr_mult),
+            "llrd_decay": float(args.llrd_decay),
+            "focal_alpha": focal_alpha,
+            "focal_gamma": focal_gamma,
+            "label_smoothing": float(args.label_smoothing),
+            "no_blur": bool(args.no_blur),
+            "crop_scale_min": float(args.crop_scale_min),
+            "rotation_deg": float(args.rotation_deg),
+            "bce_lambda": float(args.bce_lambda),
+            "patience": int(args.patience),
+            "seed": int(args.seed),
             "run_tag": run_tag,
             "execute_single_fold": EXECUTE_SINGLE_FOLD,
             "single_fold_index": SINGLE_FOLD_INDEX if EXECUTE_SINGLE_FOLD else None,
