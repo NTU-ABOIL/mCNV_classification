@@ -4,7 +4,7 @@ description: Team workspace layout, shared paths, and persistent DGX Spark train
 
 # Team Workspace & Shared Paths (`/srv/mCNV_ML`)
 
-Members: **CBChueh** (`cbchueh`), **Ricky** (`ricky`) — shared Linux group `ABOIL`.
+Members: **CBChueh** (`cbchueh`), **Ricky** (`ricky`), **Webbie** (`Webbie`) — shared Linux group `ABOIL`.
 
 - **Dataset (read-only)**: `/srv/mCNV_ML/data/Correct_Preprocessed_delete` (compat symlink at `/srv/mCNV_ML/Correct_Preprocessed_delete`). Never modify or delete files under `/srv/mCNV_ML/data/`.
 - **Shared heavy artifacts** (group `ABOIL`, setgid + default ACL):
@@ -14,11 +14,12 @@ Members: **CBChueh** (`cbchueh`), **Ricky** (`ricky`) — shared Linux group `AB
 - **Isolated member workspaces** (separate Git clones & branches — open only your own folder):
   - CBChueh: `/srv/mCNV_ML/workspaces/cbchueh/Swin_Meta`
   - Ricky: `/srv/mCNV_ML/workspaces/ricky/Swin_Meta`
+  - Webbie: `/srv/mCNV_ML/workspaces/webbie/Swin_Meta`
   - Each workspace symlinks `checkpoints`, `outputs`, and `.venv_Swin` to `/srv/mCNV_ML/shared/...` (all ignored by `.gitignore`).
 - **Portable paths in scripts**:
   - Never hardcode `/srv/mCNV_ML/Swin_Meta`, `/data/Irene/...`, or `/home/<user>/...` in new scripts.
   - Derive the repo root dynamically (`os.environ.get("MCNV_PROJECT_ROOT", str(Path(__file__).resolve().parents[1]))` in Python; `ROOT="${MCNV_PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"` in Bash).
-  - Prefix new experiment names and `tmux` sessions with member initials (`cb_...`, `rk_...`) to avoid overwriting each other's runs in `shared/`.
+  - Prefix new experiment names and `tmux` sessions with member initials (`cb_...`, `rk_...`, `wb_...`) to avoid overwriting each other's runs in `shared/`.
 
 # DGX Spark Training Rules
 
