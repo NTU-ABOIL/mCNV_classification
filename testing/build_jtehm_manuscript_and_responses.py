@@ -29,8 +29,14 @@ from docx.oxml.ns import qn, nsdecls
 # ---------------------------------------------------------------------------
 # PATHS
 # ---------------------------------------------------------------------------
-TEMPLATE_DOCX = "/home/cbchueh/.gemini/antigravity/brain/a83b35c8-1a2e-4f63-8875-5687f44666d0/.user_uploaded/media_1798430625089_5deeb382.docx"
-PACK_ROOT = "/srv/mCNV_ML/Swin_Meta/outputs/manuscript_revision_pack"
+ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+TEMPLATE_DOCX = os.environ.get(
+    "MCNV_TEMPLATE_DOCX",
+    "/home/cbchueh/.gemini/antigravity/brain/a83b35c8-1a2e-4f63-8875-5687f44666d0/.user_uploaded/media_1798430625089_5deeb382.docx",
+)
+PACK_ROOT = os.path.join(ROOT, "outputs", "manuscript_revision_pack")
 STYLE_ROOT = os.path.join(PACK_ROOT, "figures_minimal_origstyle")
 ORIG_DIAG_DIR = os.path.join(STYLE_ROOT, "orig_diagrams")
 COMP_FIG_DIR = os.path.join(STYLE_ROOT, "composites")

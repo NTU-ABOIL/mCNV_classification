@@ -38,7 +38,9 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.enum.shapes import MSO_SHAPE
 
-ROOT = "/srv/mCNV_ML/Swin_Meta"
+ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 PACK_DIR = os.path.join(ROOT, "outputs", "manuscript_revision_pack")
 FIG_DIR = os.path.join(PACK_DIR, "figures")
 BASE_DIR = os.path.join(ROOT, "outputs", "baseline_comparison_paired")

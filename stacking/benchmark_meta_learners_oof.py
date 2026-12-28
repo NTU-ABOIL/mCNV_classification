@@ -34,7 +34,9 @@ from sklearn.metrics import (
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-PROJECT_ROOT = "/srv/mCNV_ML/Swin_Meta"
+PROJECT_ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 OOF_ROOT = os.path.join(PROJECT_ROOT, "outputs", "oof_predictions", "swin_tiny")
 OUT_CSV = os.path.join(PROJECT_ROOT, "outputs", "meta_stacking_stage3", "ens_3seed", "meta_learner_oof_ablation.csv")
 

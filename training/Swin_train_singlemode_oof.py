@@ -84,7 +84,9 @@ torch.backends.cudnn.benchmark = False
 
 
 # ===================== DEFAULT CONFIG =====================
-PROJECT_ROOT_DIR = "/srv/mCNV_ML/Swin_Meta"
+PROJECT_ROOT_DIR = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 MASTER_MANIFEST_CSV = os.path.join(
     PROJECT_ROOT_DIR,
     "outputs", "manifests", "master_split", "master_manifest.csv"

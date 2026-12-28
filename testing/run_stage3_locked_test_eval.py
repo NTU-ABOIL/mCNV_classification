@@ -53,7 +53,9 @@ from sklearn.metrics import (
     balanced_accuracy_score,
 )
 
-PROJECT_ROOT = "/srv/mCNV_ML/Swin_Meta"
+PROJECT_ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "training"))
 from Swin_model_factory import create_model
 

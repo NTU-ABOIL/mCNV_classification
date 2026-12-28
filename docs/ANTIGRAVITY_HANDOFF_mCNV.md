@@ -58,7 +58,17 @@ All 6 new runs (`run_stage3_3seed.sh`, `stage3_3seed.log`) + 3 existing `seed=42
   1. Generate **15-checkpoint ensemble Score-CAM** visualizations on held-out test cases (TP/FP/FN/TN & modality-complementarity panels).
   2. Compile final revised manuscript tables/figures (77-pt OOF + 11-pt test + meta-learner ablation + calibration/DCA).
 
-## 6. Workspace Notes
-- Python environment: `/srv/mCNV_ML/Swin_Meta/.venv_Swin/bin/python`.
-- Rules saved in `Swin_Meta/AGENTS.md`: jobs `> 5 min` run in detached `tmux` (Top `100%×75%` `nvitop`, Bottom-left `65%×25%` script+`tee`, Bottom-right `35%×25%` `watch` `free -h`+`nvidia-smi`); jobs `< 5 min` run directly.
-- Do **not** copy or index large folders: `checkpoints/` (`647G`) and `Multimodal_outputs/` (`19G`).
+## 6. Team Workspace & Shared Infrastructure (Migrated 2026-12-28)
+- **Active Members**: `cbchueh` (CBChueh) and `ricky` (Ricky) under Linux group `ABOIL` (GitHub remote: `git@github.com:NTU-ABOIL/mCNV_classification.git`; `CB_testing` merged into `CBChueh` via PR #1 and deleted).
+- **Directory Layout (`/srv/mCNV_ML/`)**:
+  - **Dataset (read-only)**: `/srv/mCNV_ML/data/Correct_Preprocessed_delete` (compat symlink at `/srv/mCNV_ML/Correct_Preprocessed_delete`).
+  - **Shared heavy artifacts** (group `ABOIL`, `g+s` + default ACL):
+    - Checkpoints (`874G`): `/srv/mCNV_ML/shared/checkpoints`
+    - Outputs (`725M`): `/srv/mCNV_ML/shared/outputs`
+    - Python venv (`5.9G`): `/srv/mCNV_ML/shared/envs/.venv_Swin` (`/srv/mCNV_ML/shared/envs/.venv_Swin/bin/python`)
+  - **Isolated member Git workspaces** (each symlinks `checkpoints`, `outputs`, `.venv_Swin` -> `/srv/mCNV_ML/shared/...`, all ignored by `.gitignore`):
+    - CBChueh: `/srv/mCNV_ML/workspaces/cbchueh/Swin_Meta` (branch `CBChueh`)
+    - Ricky: `/srv/mCNV_ML/workspaces/ricky/Swin_Meta`
+- **Portable Paths**: All 19 active Stage 3 / baseline / manuscript Python & Bash scripts resolve `PROJECT_ROOT` dynamically from `__file__` / `BASH_SOURCE[0]` (overridable via `MCNV_PROJECT_ROOT` / `MCNV_PYTHON`). Note: `training/eval.ipynb` (8 cells) and 38 legacy `/data/Irene/...` scripts still retain legacy paths if ever rerun.
+- **DGX Spark Rules** (in `AGENTS.md`): Always check `nvitop` / `tmux ls` before launching GPU runs; prefix new run names and `tmux` sessions with `cb_` / `rk_`; jobs `> 5 min` run in detached `tmux` (Top `100%×75%` `nvitop`, Bottom-left `65%×25%` script+`tee`, Bottom-right `35%×25%` `watch` `free -h`+`nvidia-smi`); jobs `< 5 min` run directly.
+- Do **not** copy or index large folders: `checkpoints/` (`874G`), `outputs/`, or legacy `Multimodal_outputs/` (`19G`).

@@ -29,7 +29,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from sklearn.metrics import roc_curve, precision_recall_curve
 
-ROOT = "/srv/mCNV_ML/Swin_Meta"
+ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 BASE_DIR = os.path.join(ROOT, "outputs", "baseline_comparison_paired")
 FIG_DIR = os.path.join(BASE_DIR, "figures_manuscript_no_convnext")
 PACK_FIG_DIR = os.path.join(ROOT, "outputs", "manuscript_revision_pack", "figures")

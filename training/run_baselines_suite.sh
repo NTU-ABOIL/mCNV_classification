@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PY="/srv/mCNV_ML/Swin_Meta/.venv_Swin/bin/python"
-ROOT="/srv/mCNV_ML/Swin_Meta"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${MCNV_PROJECT_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+PY="${MCNV_PYTHON:-/srv/mCNV_ML/shared/envs/.venv_Swin/bin/python}"
 MANIFEST="${ROOT}/outputs/manifests/master_split/master_manifest_paired_5fold.csv"
 TRAIN_SINGLE="${ROOT}/training/Swin_train_singlemode_oof.py"
 TRAIN_E2E="${ROOT}/training/train_e2e_swin_midfusion_oof.py"

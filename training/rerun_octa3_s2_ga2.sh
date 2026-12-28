@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/srv/mCNV_ML/Swin_Meta"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${MCNV_PROJECT_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+PYTHON="${MCNV_PYTHON:-/srv/mCNV_ML/shared/envs/.venv_Swin/bin/python}"
+cd "${SCRIPT_DIR}"
 SCRIPT="Swin_train_singlemode_oof.py"
 MANIFEST="../outputs/manifests/master_split/master_manifest_paired_5fold.csv"
 MODEL="swin_tiny"
@@ -17,7 +20,7 @@ find \
 
 echo ""
 echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Rerunning ${NOTE} ==="
-python "${SCRIPT}" \
+"${PYTHON}" "${SCRIPT}" \
   --model_name "${MODEL}" \
   --modality "${MOD}" \
   --master_manifest_csv "${MANIFEST}" \

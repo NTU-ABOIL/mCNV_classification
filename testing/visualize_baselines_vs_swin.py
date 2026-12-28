@@ -22,7 +22,9 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 from sklearn.metrics import roc_curve, precision_recall_curve
 
-ROOT = "/srv/mCNV_ML/Swin_Meta"
+ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 BASE_DIR = os.path.join(ROOT, "outputs", "baseline_comparison_paired")
 FIG_DIR = os.path.join(BASE_DIR, "figures")
 os.makedirs(FIG_DIR, exist_ok=True)

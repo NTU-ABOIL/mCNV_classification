@@ -59,7 +59,9 @@ from sklearn.metrics import (
     balanced_accuracy_score,
 )
 
-ROOT = "/srv/mCNV_ML/Swin_Meta"
+ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 OOF_DIR = os.path.join(ROOT, "outputs", "meta_stacking_stage3", "ens_3seed")
 TEST_DIR = os.path.join(ROOT, "outputs", "final_test_evaluation_stage3", "ens_3seed")
 TRAIN_DIR = os.path.join(ROOT, "outputs", "training", "swin_tiny")

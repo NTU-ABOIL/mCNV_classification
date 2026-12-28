@@ -1,6 +1,6 @@
 __pycache__/
-checkpoints/
-outputs/
+checkpoints
+outputs
 *.pth
 *.pt
 .ipynb_checkpoints/
@@ -11,8 +11,8 @@ outputs/
 *.txt
 *.png
 *.safetensors
-.venv_Swin/
-Multimodal_outputs/
-EffNetB0_outputs/
-VGG16_outputs/
-Multimodal_outputs/
+.venv_Swin
+Multimodal_outputs
+EffNetB0_outputs
+VGG16_outputs
+pics_outputs

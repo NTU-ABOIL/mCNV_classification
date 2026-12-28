@@ -40,7 +40,9 @@ import timm
 
 from sklearn.metrics import roc_auc_score, average_precision_score, roc_curve
 
-PROJECT_ROOT = "/srv/mCNV_ML/Swin_Meta"
+PROJECT_ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 MANIFEST_DEFAULT = os.path.join(
     PROJECT_ROOT, "outputs", "manifests", "master_split", "master_manifest_paired_5fold.csv"
 )

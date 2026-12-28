@@ -51,7 +51,9 @@ from pptx.enum.shapes import MSO_SHAPE
 # ---------------------------------------------------------------------------
 # PATHS
 # ---------------------------------------------------------------------------
-ROOT = "/srv/mCNV_ML/Swin_Meta"
+ROOT = os.environ.get(
+    "MCNV_PROJECT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 OOF_DIR = os.path.join(ROOT, "outputs", "meta_stacking_stage3", "ens_3seed")
 TEST_DIR = os.path.join(ROOT, "outputs", "final_test_evaluation_stage3", "ens_3seed")
 BASE_DIR = os.path.join(ROOT, "outputs", "baseline_comparison_paired")
