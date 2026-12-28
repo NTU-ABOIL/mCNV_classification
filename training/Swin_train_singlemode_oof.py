@@ -412,6 +412,67 @@ def swin_layer_id_from_name(name: str) -> int:
     return 0
 
 
+def backbone_layer_id_from_name(model_name: str, name: str):
+    """
+    Return (is_head, layer_id, max_backbone_id) for fair LLRD across all supported backbones.
+    """
+    if model_name == "swin_tiny":
+        return name.startswith("head"), swin_layer_id_from_name(name), 5
+
+    if model_name == "convnext_tiny":
+        if name.startswith("head.fc"):
+            return True, 0, 5
+        if name.startswith("stem"):
+            return False, 0, 5
+        if name.startswith("stages."):
+            return False, int(name.split(".")[1]) + 1, 5
+        if name.startswith("head.norm"):
+            return False, 5, 5
+        return False, 0, 5
+
+    if model_name == "retfound":
+        if name.startswith("head."):
+            return True, 0, 25
+        if name.startswith("patch_embed") or name in ("cls_token", "pos_embed"):
+            return False, 0, 25
+        if name.startswith("blocks."):
+            return False, int(name.split(".")[1]) + 1, 25
+        if name.startswith("norm."):
+            return False, 25, 25
+        return False, 0, 25
+
+    if model_name == "efficientnet_b0":
+        if name.startswith("classifier"):
+            return True, 0, 8
+        if name.startswith("conv_stem") or name.startswith("bn1"):
+            return False, 0, 8
+        if name.startswith("blocks."):
+            return False, int(name.split(".")[1]) + 1, 8
+        if name.startswith("conv_head") or name.startswith("bn2"):
+            return False, 8, 8
+        return False, 0, 8
+
+    if model_name == "vgg16":
+        if name.startswith("head."):
+            return True, 0, 5
+        if name.startswith("pre_logits."):
+            return False, 5, 5
+        if name.startswith("features."):
+            idx = int(name.split(".")[1])
+            if idx <= 4:
+                return False, 0, 5
+            if idx <= 9:
+                return False, 1, 5
+            if idx <= 16:
+                return False, 2, 5
+            if idx <= 23:
+                return False, 3, 5
+            return False, 4, 5
+        return False, 0, 5
+
+    return False, 0, 1
+
+
 def build_optimizer(
     model: nn.Module,
     model_name: str,
@@ -432,21 +493,16 @@ def build_optimizer(
         return optim.AdamW(params, lr=lr, weight_decay=weight_decay)
 
     if mode == "LLRD_FULL":
-        # Swin gets LLRD; other backbones fallback to normal AdamW
-        if model_name != "swin_tiny":
-            return optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-
         groups = {}
-        max_backbone_id = 5
 
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
 
-            if name.startswith("head"):
+            is_head, lid, max_backbone_id = backbone_layer_id_from_name(model_name, name)
+            if is_head:
                 pg_lr = lr
             else:
-                lid = swin_layer_id_from_name(name)
                 pg_lr = lr * backbone_lr_mult * (llrd_decay ** (max_backbone_id - lid))
                 if 0 > lid or lid > max_backbone_id:
                     raise ValueError(f"Unexpected layer_id={lid} for {name}")
@@ -972,8 +1028,10 @@ def train_one_fold(
                 x = x.to(device, non_blocking=True)
                 y = y.to(device, non_blocking=True)
 
-                logits = model(x)
-                raw_loss = focal(logits, y)
+                use_bf16 = bool(getattr(args, "amp_bf16", False)) and (device.type == "cuda")
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = model(x)
+                    raw_loss = focal(logits.float(), y)
 
                 group_start = (batch_idx // grad_accum) * grad_accum
                 group_size = min(grad_accum, num_batches - group_start)
@@ -989,10 +1047,10 @@ def train_one_fold(
                     bs = y.size(0)
                     train_focal_sum += float(raw_loss.item()) * bs
 
-                    train_bce_batch = bce(logits.detach(), y.float().view(-1, 1))
+                    train_bce_batch = bce(logits.detach().float(), y.float().view(-1, 1))
                     train_bce_sum += float(train_bce_batch.item()) * bs
 
-                    pred = (torch.sigmoid(logits) >= 0.5).long().view(-1)
+                    pred = (torch.sigmoid(logits.float()) >= 0.5).long().view(-1)
                     train_corr += (pred == y).sum().item()
                     train_tot += bs
 
@@ -1345,7 +1403,7 @@ def build_argparser():
         "--model_name",
         type=str,
         default="swin_tiny",
-        choices=["swin_tiny", "vgg16", "efficientnet_b0"]
+        choices=["swin_tiny", "vgg16", "efficientnet_b0", "convnext_tiny", "retfound"]
     )
     parser.add_argument(
         "--modality",
@@ -1387,6 +1445,7 @@ def build_argparser():
     parser.add_argument("--rotation_deg", type=float, default=5.0, help="Max degrees for RandomRotation")
     parser.add_argument("--swin_no_wd_pos", action="store_true", help="Exclude pos_embed/rel_pos_bias_table from WD")
     parser.add_argument("--seed", type=int, default=RANDOM_SEED)
+    parser.add_argument("--amp_bf16", action="store_true", help="Enable CUDA bfloat16 autocast during training")
     return parser
 
 

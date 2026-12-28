@@ -19,6 +19,8 @@ MODEL_NAME_MAP = {
     "swin_tiny": "swin_tiny_patch4_window7_224",
     "vgg16": "vgg16",
     "efficientnet_b0": "efficientnet_b0",
+    "convnext_tiny": "convnext_tiny",
+    "retfound": "hf-hub:bitfount/RETFound_MAE_OCT",
 }
 
 
@@ -42,7 +44,7 @@ def get_backbone_name(model_name: str) -> str:
     model_name = normalize_model_name(model_name)
     return MODEL_NAME_MAP[model_name]
 
-SUPPORTS_DROP_PATH = {"swin_tiny", "efficientnet_b0"}
+SUPPORTS_DROP_PATH = {"swin_tiny", "efficientnet_b0", "convnext_tiny", "retfound"}
 
 
 def create_model(
